@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
 Gutenberg Type Test - a terminal typing speed test using passages from
-Project Gutenberg books (via the Gutendex API, https://gutendex.com).
+Project Gutenberg books (Gutendex API) or song lyrics (LRCLIB API).
 
 Usage:
-    python typetest.py            # 2 minute cap, live quotes
-    python typetest.py --time 60  # custom time cap (seconds)
-    python typetest.py --offline  # skip the network, use built-in quotes
+    python typetest.py                      # book passages, 2 minute cap
+    python typetest.py --source lyrics      # random song lyrics
+    python typetest.py --artist "Queen"     # lyrics from one artist
+    python typetest.py --source mixed       # random books / lyrics each test
+    python typetest.py --time 60            # custom time cap (seconds)
+    python typetest.py --offline            # built-in quotes, no network
+    python typetest.py --stats              # print your progress and exit
 
 Windows: pip install windows-curses
 Keys:    type to play - Backspace corrects - Esc ends the test early.
+         On the results screen: Enter = next, s = progress stats, q = quit.
 """
 import argparse
 import curses
@@ -20,16 +25,18 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 TIME_LIMIT = 120
 API = "https://gutendex.com/books/"
+LRCLIB = "https://lrclib.net/api/search"
 HISTORY_FILE = Path.home() / ".gutenberg_typetest.json"
 MIN_LEN, MAX_LEN = 150, 380
-HEADERS = {"User-Agent": "gutenberg-typetest/1.0"}
+HEADERS = {"User-Agent": "gutenberg-typetest/1.1 (personal typing practice)"}
 
 
 # --------------------------------------------------------------------------
@@ -41,6 +48,8 @@ class Quote:
     title: str
     author: str
     offline: bool = False
+    kind: str = "book"      # "book" or "song"
+    note: str = ""          # shown on the results screen (e.g. fetch problems)
 
 
 FALLBACK = [
@@ -65,6 +74,20 @@ FALLBACK = [
         "interest me on shore, I thought I would sail about a little and see "
         "the watery part of the world.",
         "Moby Dick; Or, The Whale", "Herman Melville", True),
+]
+
+# LRCLIB has no "random song" endpoint, so random mode picks one of these
+# artists and then a random song from the search results.
+SEED_ARTISTS = [
+    "The Beatles", "Queen", "Fleetwood Mac", "Elton John", "David Bowie",
+    "Bob Dylan", "Johnny Cash", "Stevie Wonder", "Prince", "Michael Jackson",
+    "Madonna", "Nirvana", "Radiohead", "Coldplay", "U2", "Adele",
+    "Taylor Swift", "Beyonce", "Rihanna", "Bruno Mars", "Ed Sheeran",
+    "Billie Eilish", "Lady Gaga", "Kendrick Lamar", "Outkast", "Bob Marley",
+    "Led Zeppelin", "Pink Floyd", "The Rolling Stones", "Simon & Garfunkel",
+    "Dolly Parton", "Whitney Houston", "Amy Winehouse", "Arctic Monkeys",
+    "Green Day", "Metallica", "Daft Punk", "Lorde", "Dua Lipa", "The Killers",
+    "Joni Mitchell", "Leonard Cohen", "Tracy Chapman", "Sade", "Lizzo",
 ]
 
 TRANS = str.maketrans({
@@ -178,21 +201,90 @@ def fetch_quote():
     raise RuntimeError("no usable quote found")
 
 
+# ---- lyrics (LRCLIB) ------------------------------------------------------
+def lyric_stanzas(plain):
+    """Split plain lyrics into stanzas of cleaned, typeable lines."""
+    stanzas = []
+    for block in re.split(r"\n\s*\n", plain.replace("\r\n", "\n")):
+        lines = []
+        for raw in block.split("\n"):
+            ln = clean(re.sub(r"\[[^\]]*\]", "", raw))  # drop [Chorus] etc.
+            if ln:
+                lines.append(ln)
+            elif raw.strip() and lines:   # untypeable line: end the stanza here
+                stanzas.append(lines)
+                lines = []
+        if lines:
+            stanzas.append(lines)
+    return stanzas
+
+
+def lyric_chunk(plain):
+    """Pick a random run of consecutive lines that fits MIN_LEN..MAX_LEN."""
+    stanzas = lyric_stanzas(plain)
+    starts = list(range(len(stanzas)))
+    random.shuffle(starts)
+    for s in starts:
+        chunk, full = "", False
+        for stz in stanzas[s:]:
+            for ln in stz:
+                nxt = (chunk + " " + ln).strip()
+                if len(nxt) > MAX_LEN:
+                    full = True
+                    break
+                chunk = nxt
+            if full or len(chunk) >= MIN_LEN:
+                break
+        if MIN_LEN <= len(chunk) <= MAX_LEN:
+            return chunk
+    return None
+
+
+def fetch_lyrics(artist=None):
+    """Random song by `artist`, or by a random artist from SEED_ARTISTS."""
+    for _ in range(5):
+        who = artist or random.choice(SEED_ARTISTS)
+        url = LRCLIB + "?" + urllib.parse.urlencode({"q": who})
+        songs = json.loads(http_get(url, limit=4_000_000))
+        want = who.lower()
+        songs = [s for s in songs if want in (s.get("artistName") or "").lower()]
+        random.shuffle(songs)
+        for s in songs:
+            plain = s.get("plainLyrics")
+            if s.get("instrumental") or not plain:
+                continue
+            chunk = lyric_chunk(plain)
+            if chunk:
+                return Quote(chunk, s.get("trackName") or "Unknown song",
+                             s.get("artistName") or who, kind="song")
+        if artist:
+            raise RuntimeError(f"no usable songs found for artist '{artist}'")
+    raise RuntimeError("no usable lyrics found")
+
+
 class QuoteSource:
     """Fetches quotes, prefetching the next one while you type."""
 
-    def __init__(self, offline=False):
+    def __init__(self, offline=False, source="books", artist=None):
         self.offline = offline
+        self.source = source
+        self.artist = artist
         self._next = None
         self._thread = None
 
     def _fetch_or_fallback(self):
+        kind = random.choice(("books", "lyrics")) if self.source == "mixed" else self.source
         if self.offline:
-            return random.choice(FALLBACK)
+            q = random.choice(FALLBACK)
+            if kind == "lyrics":
+                q = replace(q, note="Offline mode: lyrics need the network, so this is a book passage.")
+            return q
         try:
-            return fetch_quote()
-        except Exception:
-            return random.choice(FALLBACK)
+            return fetch_lyrics(self.artist) if kind == "lyrics" else fetch_quote()
+        except Exception as e:
+            what = "lyrics" if kind == "lyrics" else "Gutenberg"
+            msg = f"Couldn't get {what} ({type(e).__name__}: {e})".replace("\n", " ")
+            return replace(random.choice(FALLBACK), note=msg[:110] + "; using a built-in passage.")
 
     def _work(self):
         self._next = self._fetch_or_fallback()
@@ -279,9 +371,13 @@ class Session:
             return 100.0
         return 100.0 * (self.keystrokes - len(self.errors)) / self.keystrokes
 
+    def mistake_rate(self):
+        """Mistakes per 100 keystrokes."""
+        return 100.0 * len(self.errors) / self.keystrokes if self.keystrokes else 0.0
+
 
 # --------------------------------------------------------------------------
-# History / overall stats
+# History / overall stats / trends
 # --------------------------------------------------------------------------
 def load_history():
     try:
@@ -302,6 +398,85 @@ def overall_wpm(entries):
     if secs <= 0:
         return 0.0
     return (sum(e["correct"] for e in entries) / 5) / (secs / 60)
+
+
+def mistakes_per_100(e):
+    return 100.0 - e["acc"]          # acc = (keys - errors) / keys
+
+
+def verdict(old, new, tol, higher_better=True):
+    d = new - old
+    if abs(d) < tol:
+        return "steady", ""
+    good = (d > 0) == higher_better
+    return ("improving" if good else "slipping"), ("good" if good else "bad")
+
+
+def key_label(c):
+    return "space" if c == " " else repr(c)
+
+
+def trend_report(hist, chart_rows=10, key_rows=5):
+    """Return [(text, kind)] lines; kind is '', 'head', 'good' or 'bad'."""
+    out = []
+
+    def add(t="", k=""):
+        out.append((t, k))
+
+    n = len(hist)
+    if n == 0:
+        add("No completed tests recorded yet - finish a few and check back.")
+        return out
+    add(f"{n} tests recorded    overall {overall_wpm(hist):.1f} WPM    "
+        f"best {max(e['wpm'] for e in hist):.1f} WPM", "head")
+    if n < 4:
+        add()
+        add("Complete at least 4 tests to see whether you're improving.")
+        return out
+
+    w = min(10, n // 2)
+    rec, pri = hist[-w:], hist[-2 * w:-w]
+
+    def avg(xs):
+        return sum(xs) / len(xs)
+
+    add()
+    add(f"Last {w} tests vs the {w} before them", "head")
+    for name, fn, tol, hb in (
+        ("Speed (WPM)", lambda e: e["wpm"], 1.0, True),
+        ("Accuracy (%)", lambda e: e["acc"], 0.5, True),
+        ("Mistakes / 100 keys", mistakes_per_100, 0.5, False),
+    ):
+        o, nw = avg([fn(e) for e in pri]), avg([fn(e) for e in rec])
+        word, kind = verdict(o, nw, tol, hb)
+        add(f"  {name:<21}{o:>6.1f} ->{nw:>6.1f}   {word}", kind)
+
+    add()
+    add("Mistakes per 100 keys, latest tests (each # = 0.5)", "head")
+    base = n - min(n, chart_rows)
+    for i, e in enumerate(hist[base:], start=base + 1):
+        r = mistakes_per_100(e)
+        add(f"  #{i:<4}{e['wpm']:>6.1f} WPM {r:>6.1f}  " + "#" * min(int(round(r * 2)), 40))
+
+    add()
+    add("Keys you miss most (avg misses per test: earlier -> recent)", "head")
+    kr = [e for e in rec if "missed" in e]
+    kp = [e for e in pri if "missed" in e]
+    total = Counter()
+    for e in hist:
+        for c, v in e.get("missed", {}).items():
+            total[c] += v
+    if not total:
+        add("  (key-level data starts with your next test)")
+    for c, _ in total.most_common(key_rows):
+        b = sum(e["missed"].get(c, 0) for e in kr) / len(kr) if kr else 0.0
+        if not kp:
+            add(f"  {key_label(c):<7}{b:>5.1f} per test recently (not enough earlier data yet)")
+            continue
+        a = sum(e["missed"].get(c, 0) for e in kp) / len(kp)
+        word, kind = verdict(a, b, 0.3, higher_better=False)
+        add(f"  {key_label(c):<7}{a:>5.1f} ->{b:>5.1f}   {word}", kind)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -414,14 +589,30 @@ def run_test(stdscr, quote, limit):
     return sess
 
 
+def show_stats(stdscr, history):
+    stdscr.erase()
+    h, _ = stdscr.getmaxyx()
+    put(stdscr, 0, 2, "Your progress", curses.A_BOLD)
+    attr = {"head": curses.A_BOLD, "good": GREEN, "bad": RED, "": 0}
+    rows = max(3, min(12, h - 19))
+    for r, (t, k) in enumerate(trend_report(history, chart_rows=rows)):
+        put(stdscr, r + 2, 2, t, attr[k])
+    put(stdscr, h - 1, 2, "Press any key to go back", curses.A_DIM)
+    stdscr.refresh()
+    stdscr.getch()
+
+
 def show_results(stdscr, sess, quote, session_log, history):
     now = sess.end or time.time()
     secs = sess.elapsed(now)
     counted = (not sess.aborted) and len(sess.typed) >= 10 and secs > 0
+    prev = list(history[-10:])
     if counted:
         entry = {"ts": int(time.time()), "correct": sess.correct(), "seconds": secs,
                  "wpm": round(sess.wpm(now), 1), "acc": round(sess.accuracy(), 1),
-                 "title": quote.title}
+                 "title": quote.title, "kind": quote.kind,
+                 "errors": len(sess.errors), "keys": sess.keystrokes,
+                 "missed": dict(Counter(e for _, e, _ in sess.errors))}
         session_log.append(entry)
         history.append(entry)
         save_history(history)
@@ -435,14 +626,27 @@ def show_results(stdscr, sess, quote, session_log, history):
     else:
         lines.append(("Passage complete!", curses.A_BOLD | GREEN))
     lines.append(("", 0))
-    lines.append((f"Source:  {quote.title}", curses.A_BOLD))
-    lines.append((f"Author:  {quote.author}" +
-                  ("   (offline quote)" if quote.offline else ""), curses.A_BOLD))
+    song = quote.kind == "song"
+    lines.append((f"{'Song:  ' if song else 'Source:'}  {quote.title}", curses.A_BOLD))
+    lines.append((f"{'Artist:' if song else 'Author:'}  {quote.author}" +
+                  ("   (offline quote)" if quote.offline and not quote.note else ""),
+                  curses.A_BOLD))
+    if quote.note:
+        lines.append((quote.note, curses.A_DIM))
     lines.append(("", 0))
     lines.append((f"This test:  {sess.wpm(now):.1f} WPM   (raw {sess.raw_wpm(now):.1f})   "
                   f"accuracy {sess.accuracy():.1f}%   time {secs:.1f}s", 0))
     lines.append((f"Chars: {len(sess.typed)}/{len(sess.text)} typed, {sess.correct()} correct   "
                   f"Mistakes: {len(sess.errors)} ({sess.uncorrected()} left uncorrected)", 0))
+    rate = sess.mistake_rate()
+    rate_line, rate_attr = f"Mistake rate: {rate:.1f} per 100 keystrokes", 0
+    if counted and prev:
+        base = sum(mistakes_per_100(e) for e in prev) / len(prev)
+        word, kind = verdict(base, rate, 0.5, higher_better=False)
+        word = {"improving": "better than", "slipping": "worse than", "steady": "about the same as"}[word]
+        rate_line += f"  ({word} your recent avg of {base:.1f})"
+        rate_attr = {"good": GREEN, "bad": RED, "": 0}[kind]
+    lines.append((rate_line, rate_attr))
     if counted or session_log:
         best = max([e["wpm"] for e in history] + [0])
         lines.append((f"Session:    {overall_wpm(session_log):.1f} WPM over {len(session_log)} test(s)", CYAN))
@@ -465,18 +669,20 @@ def show_results(stdscr, sess, quote, session_log, history):
     else:
         lines.append(("Flawless - no mistakes!", GREEN | curses.A_BOLD))
 
-    stdscr.erase()
-    for r, (s, a) in enumerate(lines):
-        put(stdscr, r + 1, 2, s, a)
-    h, _ = stdscr.getmaxyx()
-    put(stdscr, h - 1, 2, "Enter = next quote    q = quit", curses.A_DIM)
-    stdscr.refresh()
     while True:
+        stdscr.erase()
+        for r, (s, a) in enumerate(lines):
+            put(stdscr, r + 1, 2, s, a)
+        h, _ = stdscr.getmaxyx()
+        put(stdscr, h - 1, 2, "Enter = next quote    s = progress stats    q = quit", curses.A_DIM)
+        stdscr.refresh()
         k = stdscr.getch()
         if k in (10, 13, curses.KEY_ENTER):
             return True
         if k in (ord("q"), ord("Q"), 27):
             return False
+        if k in (ord("s"), ord("S")):
+            show_stats(stdscr, history)
 
 
 def app(stdscr, args):
@@ -492,12 +698,14 @@ def app(stdscr, args):
     else:
         RED = curses.A_STANDOUT
 
-    source = QuoteSource(offline=args.offline)
+    source = QuoteSource(offline=args.offline, source=args.source, artist=args.artist)
     history, session_log = load_history(), []
+    msg = {"books": "Fetching a passage from Project Gutenberg...",
+           "lyrics": "Fetching song lyrics from LRCLIB...",
+           "mixed": "Fetching a passage..."}[args.source]
     while True:
         stdscr.erase()
-        put(stdscr, 1, 2, "Fetching a passage from Project Gutenberg..." if not args.offline
-            else "Picking a built-in passage...")
+        put(stdscr, 1, 2, "Picking a built-in passage..." if args.offline else msg)
         stdscr.refresh()
         quote = source.get()
         source.prefetch()
@@ -507,10 +715,19 @@ def app(stdscr, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Gutenberg typing speed test")
+    ap = argparse.ArgumentParser(description="Gutenberg / lyrics typing speed test")
     ap.add_argument("--time", type=int, default=TIME_LIMIT, help="time cap in seconds (default 120)")
+    ap.add_argument("--source", choices=("books", "lyrics", "mixed"), default=None,
+                    help="where quotes come from (default: books, or lyrics if --artist is given)")
+    ap.add_argument("--artist", help="only use songs by this artist (implies --source lyrics)")
     ap.add_argument("--offline", action="store_true", help="use built-in quotes, no network")
+    ap.add_argument("--stats", action="store_true", help="print your progress and exit")
     args = ap.parse_args()
+    if args.stats:
+        for text, _ in trend_report(load_history(), chart_rows=15):
+            print(text)
+        return
+    args.source = args.source or ("lyrics" if args.artist else "books")
     os.environ.setdefault("ESCDELAY", "25")
     try:
         curses.wrapper(app, args)
