@@ -12,6 +12,9 @@ Usage:
     python typetest.py --offline            # built-in quotes, no network
     python typetest.py --stats              # print your progress and exit
 
+Artists you pass with --artist are remembered once they return songs, and are
+added to the pool used for random lyrics (saved in ~/.gutenberg_typetest_artists.json).
+
 Windows: pip install windows-curses
 Keys:    type to play - Backspace corrects - Esc ends the test early.
          On the results screen: Enter = next, s = progress stats, q = quit.
@@ -35,6 +38,7 @@ TIME_LIMIT = 120
 API = "https://gutendex.com/books/"
 LRCLIB = "https://lrclib.net/api/search"
 HISTORY_FILE = Path.home() / ".gutenberg_typetest.json"
+ARTISTS_FILE = Path.home() / ".gutenberg_typetest_artists.json"
 MIN_LEN, MAX_LEN = 150, 380
 HEADERS = {"User-Agent": "gutenberg-typetest/1.1 (personal typing practice)"}
 
@@ -240,10 +244,31 @@ def lyric_chunk(plain):
     return None
 
 
+def load_custom_artists():
+    try:
+        data = json.loads(ARTISTS_FILE.read_text())
+        return [a for a in data if isinstance(a, str) and a.strip()]
+    except Exception:
+        return []
+
+
+def add_custom_artist(name):
+    """Remember an artist for random mode. Returns True if newly added."""
+    custom = load_custom_artists()
+    if name.lower() in {a.lower() for a in SEED_ARTISTS + custom}:
+        return False
+    try:
+        ARTISTS_FILE.write_text(json.dumps(custom + [name], indent=1))
+    except Exception:
+        return False
+    return True
+
+
 def fetch_lyrics(artist=None):
-    """Random song by `artist`, or by a random artist from SEED_ARTISTS."""
+    """Random song by `artist`, or by a random artist from the seed + saved lists."""
+    pool = SEED_ARTISTS + [a for a in load_custom_artists() if a not in SEED_ARTISTS]
     for _ in range(5):
-        who = artist or random.choice(SEED_ARTISTS)
+        who = artist or random.choice(pool)
         url = LRCLIB + "?" + urllib.parse.urlencode({"q": who})
         songs = json.loads(http_get(url, limit=4_000_000))
         want = who.lower()
@@ -255,8 +280,15 @@ def fetch_lyrics(artist=None):
                 continue
             chunk = lyric_chunk(plain)
             if chunk:
+                name, note = s.get("artistName") or who, ""
+                if artist:  # it returned songs, so remember it for random mode
+                    exact = next((x["artistName"] for x in songs
+                                  if (x.get("artistName") or "").lower() == want), None)
+                    name = exact or name
+                    if add_custom_artist(name):
+                        note = f"Added {name} to your random-song artist list."
                 return Quote(chunk, s.get("trackName") or "Unknown song",
-                             s.get("artistName") or who, kind="song")
+                             name, kind="song", note=note)
         if artist:
             raise RuntimeError(f"no usable songs found for artist '{artist}'")
     raise RuntimeError("no usable lyrics found")
@@ -409,7 +441,26 @@ def verdict(old, new, tol, higher_better=True):
     if abs(d) < tol:
         return "steady", ""
     good = (d > 0) == higher_better
-    return ("improving" if good else "slipping"), ("good" if good else "bad")
+    return ("improving" if good else "room to grow"), ("good" if good else "bad")
+
+
+def encouragement(wpm, acc, rate, prior):
+    """One honest, upbeat line about a finished test. `prior` = earlier history."""
+    if not prior:
+        return "Great start - this is your baseline. Come back and beat it!"
+    recent = prior[-10:]
+    best = max(e["wpm"] for e in prior)
+    avg_wpm = sum(e["wpm"] for e in recent) / len(recent)
+    avg_rate = sum(mistakes_per_100(e) for e in recent) / len(recent)
+    if wpm > best + 0.05:
+        return f"New personal best - {wpm - best:.1f} WPM faster than your previous top speed!"
+    if acc >= 98:
+        return "Beautifully clean typing - accuracy like that is the foundation of speed."
+    if rate < avg_rate - 0.5:
+        return "Cleaner than your recent tests - the practice is paying off."
+    if wpm >= avg_wpm:
+        return "Right on your usual pace - steady practice is how speed gets built."
+    return "A little off your usual pace - totally normal. The trend over many tests is what counts."
 
 
 def key_label(c):
@@ -442,6 +493,7 @@ def trend_report(hist, chart_rows=10, key_rows=5):
 
     add()
     add(f"Last {w} tests vs the {w} before them", "head")
+    kinds = []
     for name, fn, tol, hb in (
         ("Speed (WPM)", lambda e: e["wpm"], 1.0, True),
         ("Accuracy (%)", lambda e: e["acc"], 0.5, True),
@@ -449,7 +501,18 @@ def trend_report(hist, chart_rows=10, key_rows=5):
     ):
         o, nw = avg([fn(e) for e in pri]), avg([fn(e) for e in rec])
         word, kind = verdict(o, nw, tol, hb)
+        kinds.append(kind)
         add(f"  {name:<21}{o:>6.1f} ->{nw:>6.1f}   {word}", kind)
+    n_good = kinds.count("good")
+    if n_good == len(kinds):
+        add("All three measures are moving the right way - lovely work!", "good")
+    elif n_good:
+        add(f"{n_good} of {len(kinds)} measures are improving - your practice is showing.", "good")
+    elif "bad" in kinds:
+        add("Dips and plateaus are a normal part of learning. Your best is "
+            f"{max(e['wpm'] for e in hist):.1f} WPM, so you know you can get there.")
+    else:
+        add("Holding steady - consistency is a skill too.")
 
     add()
     add("Mistakes per 100 keys, latest tests (each # = 0.5)", "head")
@@ -482,7 +545,7 @@ def trend_report(hist, chart_rows=10, key_rows=5):
 # --------------------------------------------------------------------------
 # Curses UI
 # --------------------------------------------------------------------------
-GREEN = RED = CYAN = 0
+GREEN = RED = CYAN = YELLOW = 0
 
 
 def put(win, y, x, s, attr=0):
@@ -593,7 +656,7 @@ def show_stats(stdscr, history):
     stdscr.erase()
     h, _ = stdscr.getmaxyx()
     put(stdscr, 0, 2, "Your progress", curses.A_BOLD)
-    attr = {"head": curses.A_BOLD, "good": GREEN, "bad": RED, "": 0}
+    attr = {"head": curses.A_BOLD, "good": GREEN, "bad": YELLOW, "": 0}
     rows = max(3, min(12, h - 19))
     for r, (t, k) in enumerate(trend_report(history, chart_rows=rows)):
         put(stdscr, r + 2, 2, t, attr[k])
@@ -606,7 +669,8 @@ def show_results(stdscr, sess, quote, session_log, history):
     now = sess.end or time.time()
     secs = sess.elapsed(now)
     counted = (not sess.aborted) and len(sess.typed) >= 10 and secs > 0
-    prev = list(history[-10:])
+    prior = list(history)
+    prev = prior[-10:]
     if counted:
         entry = {"ts": int(time.time()), "correct": sess.correct(), "seconds": secs,
                  "wpm": round(sess.wpm(now), 1), "acc": round(sess.accuracy(), 1),
@@ -619,12 +683,14 @@ def show_results(stdscr, sess, quote, session_log, history):
 
     lines = []  # (text, attr)
     if sess.aborted:
-        lines.append(("Test ended early (not counted in your averages)", curses.A_BOLD))
+        lines.append(("Test ended early - no worries, it won't count toward your averages.", curses.A_BOLD))
     elif sess.timed_out:
         pct = 100 * len(sess.typed) // len(sess.text)
-        lines.append((f"Time's up! You got through {pct}% of the passage.", curses.A_BOLD))
+        lines.append((f"Time's up! You made it through {pct}% of the passage.", curses.A_BOLD))
     else:
         lines.append(("Passage complete!", curses.A_BOLD | GREEN))
+    if counted:
+        lines.append((encouragement(sess.wpm(now), sess.accuracy(), sess.mistake_rate(), prior), GREEN))
     lines.append(("", 0))
     song = quote.kind == "song"
     lines.append((f"{'Song:  ' if song else 'Source:'}  {quote.title}", curses.A_BOLD))
@@ -643,9 +709,10 @@ def show_results(stdscr, sess, quote, session_log, history):
     if counted and prev:
         base = sum(mistakes_per_100(e) for e in prev) / len(prev)
         word, kind = verdict(base, rate, 0.5, higher_better=False)
-        word = {"improving": "better than", "slipping": "worse than", "steady": "about the same as"}[word]
+        word = {"improving": "better than", "room to grow": "a little above",
+                "steady": "about the same as"}[word]
         rate_line += f"  ({word} your recent avg of {base:.1f})"
-        rate_attr = {"good": GREEN, "bad": RED, "": 0}[kind]
+        rate_attr = {"good": GREEN, "bad": YELLOW, "": 0}[kind]
     lines.append((rate_line, rate_attr))
     if counted or session_log:
         best = max([e["wpm"] for e in history] + [0])
@@ -656,14 +723,14 @@ def show_results(stdscr, sess, quote, session_log, history):
 
     if sess.errors:
         missed = Counter(e for _, e, _ in sess.errors).most_common(4)
-        lines.append(("Most-missed keys: " + ", ".join(f"'{c}' x{n}" for c, n in missed), curses.A_BOLD))
-        lines.append(("Mistake log:", curses.A_BOLD))
+        lines.append(("Keys to practice: " + ", ".join(f"'{c}' x{n}" for c, n in missed), curses.A_BOLD))
+        lines.append(("Where the slips happened:", curses.A_BOLD))
         h, _ = stdscr.getmaxyx()
         room = max(3, h - len(lines) - 3)
         for i, exp, got in sess.errors[:room]:
             fixed = i < len(sess.typed) and sess.typed[i] == sess.text[i]
             lines.append((f"  char {i + 1:>3}: wanted {exp!r}, typed {got!r}  "
-                          f"{'fixed' if fixed else 'NOT fixed'}", RED if not fixed else 0))
+                          f"{'corrected' if fixed else 'left in'}", YELLOW if not fixed else 0))
         if len(sess.errors) > room:
             lines.append((f"  ... and {len(sess.errors) - room} more", curses.A_DIM))
     else:
@@ -686,7 +753,7 @@ def show_results(stdscr, sess, quote, session_log, history):
 
 
 def app(stdscr, args):
-    global GREEN, RED, CYAN
+    global GREEN, RED, CYAN, YELLOW
     curses.curs_set(0)
     stdscr.keypad(True)
     if curses.has_colors():
@@ -694,7 +761,8 @@ def app(stdscr, args):
         curses.init_pair(1, curses.COLOR_GREEN, -1)
         curses.init_pair(2, curses.COLOR_WHITE, curses.COLOR_RED)
         curses.init_pair(3, curses.COLOR_CYAN, -1)
-        GREEN, RED, CYAN = (curses.color_pair(i) for i in (1, 2, 3))
+        curses.init_pair(4, curses.COLOR_YELLOW, -1)
+        GREEN, RED, CYAN, YELLOW = (curses.color_pair(i) for i in (1, 2, 3, 4))
     else:
         RED = curses.A_STANDOUT
 
@@ -715,11 +783,13 @@ def app(stdscr, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Gutenberg / lyrics typing speed test")
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--time", type=int, default=TIME_LIMIT, help="time cap in seconds (default 120)")
     ap.add_argument("--source", choices=("books", "lyrics", "mixed"), default=None,
                     help="where quotes come from (default: books, or lyrics if --artist is given)")
-    ap.add_argument("--artist", help="only use songs by this artist (implies --source lyrics)")
+    ap.add_argument("--artist", help="only use songs by this artist (implies --source lyrics); "
+                    "artists that return songs are added to the random pool")
     ap.add_argument("--offline", action="store_true", help="use built-in quotes, no network")
     ap.add_argument("--stats", action="store_true", help="print your progress and exit")
     args = ap.parse_args()
